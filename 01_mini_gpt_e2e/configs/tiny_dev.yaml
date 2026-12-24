@@ -1,0 +1,37 @@
+# Stage 01: Dev / Smoke-test config (runs in seconds on CPU or 2GB MX450 via Lightning Fabric)
+fabric:
+  accelerator: auto        # "cpu" | "gpu" | "auto"
+  devices: 1
+  strategy: auto
+  precision: "32-true"     # Safe on CPU & older GPUs (MX450 Turing)
+  seed: 42
+
+model:
+  block_size: 128
+  vocab_size: 50304        # GPT-2 50257 padded to multiple of 64
+  n_layer: 4
+  n_head: 4
+  n_embd: 128
+  dropout: 0.1
+  bias: false
+
+train:
+  batch_size: 8            # ~7.2M params, fits easily in 2GB MX450 VRAM (<0.6 GB)
+  grad_accum_steps: 1
+  max_steps: 5000
+  eval_interval: 100
+  lr: 1.0e-3
+  min_lr: 1.0e-6
+  warmup_steps: 50
+  weight_decay: 0.1
+  grad_clip: 1.0
+  save_interval: 1000       # Save step_XXXXX.ckpt every N steps (0 to disable)
+  resume_from: null        # Path to checkpoint to resume training from
+  checkpoint_dir: checkpoints/tiny_dev
+
+logging:
+  tensorboard: true
+  wandb: false
+  log_dir: logs
+  project: tinyforge-mini-gpt
+  run_name: tiny_dev

@@ -1,0 +1,83 @@
+[project]
+name = "tinyforge"
+version = "0.1.0"
+description = "TinyForge: Hands-on, TDD-driven laboratory for building modern LLMs from scratch."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "lightning>=2.5.0",
+    "numpy>=1.26.0",
+    "regex>=2024.0.0",
+    "tiktoken>=0.7.0",
+    "pyyaml>=6.0.0",
+    "transformers>=5.27.1",
+    "tensorboard>=2.17.0",
+    "wandb>=0.18.0",
+]
+
+[project.optional-dependencies]
+cpu = ["torch>=2.4.0"]
+cu124 = ["torch>=2.4.0"]
+notebook = ["ipykernel>=6.29.0", "jupyterlab>=4.0.0"]
+
+[dependency-groups]
+dev = ["ruff>=0.8.0", "pytest>=8.0.0"]
+
+[tool.uv]
+conflicts = [[{ extra = "cpu" }, { extra = "cu124" }]]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-cu124", extra = "cu124" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.uv.workspace]
+members = [
+    "01_mini_gpt_e2e",
+    "02_tokenizer_and_data",
+    "03_modern_arch_and_pretrain",
+    "04_posttrain_align_rl",
+    "05_eval_and_inference",
+]
+
+[tool.pytest.ini_options]
+testpaths = [
+    "01_mini_gpt_e2e/tests",
+    "02_tokenizer_and_data/tests",
+    "03_modern_arch_and_pretrain/tests",
+    "04_posttrain_align_rl/tests",
+    "05_eval_and_inference/tests",
+]
+norecursedirs = ["refers", "*/refers", ".git", ".venv", "checkpoints", "data"]
+pythonpath = [
+    "01_mini_gpt_e2e/src",
+    "02_tokenizer_and_data/src",
+    "03_modern_arch_and_pretrain/src",
+    "04_posttrain_align_rl/src",
+    "05_eval_and_inference/src",
+]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = [
+    "**/refers/repos/**",
+    "**/refers/articles/**",
+    "**/checkpoints/**",
+    "**/logs/**",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]

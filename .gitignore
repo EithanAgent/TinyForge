@@ -221,3 +221,32 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# =============================================================================
+# TinyForge: Third-party reference repos, papers, datasets & model checkpoints
+# =============================================================================
+# Keep refers/README.md and downloader scripts tracked; Stage 01 repos are git submodules
+02_tokenizer_and_data/refers/repos/
+03_modern_arch_and_pretrain/refers/repos/
+04_posttrain_align_rl/refers/repos/
+05_eval_and_inference/refers/repos/
+**/refers/papers/*.pdf
+**/refers/papers/*.tmp
+**/refers/articles/
+
+# Training artifacts, datasets, checkpoints, and weights
+**/checkpoints/
+**/outputs/
+**/runs/
+**/wandb/
+**/data/raw/
+**/data/processed/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.gguf
+*.parquet
+*.jsonl.gz
+*.warc.gz
+

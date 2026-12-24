@@ -1,0 +1,38 @@
+# Stage 01: RTX 4090 (24GB VRAM) GPT-2 Small (~124M) via Lightning Fabric
+fabric:
+  accelerator: cuda
+  devices: 1               # Set to 2/4/8 for multi-GPU DDP with zero code changes!
+  strategy: auto           # "auto" | "ddp" | "fsdp"
+  precision: "bf16-mixed"  # Native BF16 Tensor Cores on RTX 4090
+  seed: 42
+
+model:
+  block_size: 1024
+  vocab_size: 50304
+  n_layer: 12
+  n_head: 12
+  n_embd: 768
+  dropout: 0.0
+  bias: false
+
+train:
+  batch_size: 8
+  grad_accum_steps: 8          # Effective batch = 64 * 1024 = 65,536 tokens/step
+  max_steps: 5000
+  eval_interval: 250
+  lr: 6.0e-4
+  min_lr: 6.0e-5
+  warmup_steps: 200
+  weight_decay: 0.1
+  grad_clip: 1.0
+  compile: true
+  save_interval: 500       # Save step_XXXXX.ckpt every N steps (0 to disable)
+  resume_from: null        # Path to checkpoint to resume training from
+  checkpoint_dir: checkpoints/rtx4090
+
+logging:
+  tensorboard: true
+  wandb: true
+  log_dir: logs
+  project: tinyforge-mini-gpt
+  run_name: gpt2_small_4090

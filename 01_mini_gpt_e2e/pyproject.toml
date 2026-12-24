@@ -1,0 +1,18 @@
+[project]
+name = "tinyforge-mini-gpt"
+version = "0.1.0"
+description = "Stage 01: End-to-end minimal GPT from scratch with KV Cache and training loop."
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.4.0",
+    "lightning>=2.5.0",
+    "numpy>=1.26.0",
+    "pyyaml>=6.0.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mini_gpt"]

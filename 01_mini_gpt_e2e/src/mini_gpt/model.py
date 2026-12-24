@@ -19,7 +19,7 @@ class FeedForward(nn.Module):
 
     def __init__(self, config: GPTConfig) -> None:
         super().__init__()
-        # TODO (Task 2): Implement GPT-2 style 4x expansion MLP with GELU(approximate="tanh").
+        # Implement GPT-2 style 4x expansion MLP with GELU(approximate="tanh").
         self.c_fc = nn.Linear(config.n_embd, config.n_embd * 4, bias=config.bias)
         self.gelu = nn.GELU(approximate="tanh")
         self.c_proj = nn.Linear(config.n_embd * 4, config.n_embd, bias=config.bias)

@@ -106,20 +106,24 @@ class CausalSelfAttention(nn.Module):
         Returns:
             Output tensor of shape [B, T, n_embd].
         """
-        # TODO (Task 1 & Task 4):
-        # batch size, sequence length, embedding dimensionality(n_emb)
+        # batch size, sequence length, embedding dimensionality (n_embd)
+        # x: [B, T, C]
         B, T, C = x.size()
         # 1. Project x -> q, k, v with shape [B, n_head, T, head_dim]
+        # c_attn: [B, T, C] -> [B, T, 3 * C]
+        # split:  [B, T, 3 * C] -> 3 x [B, T, C]
         q, k, v = self.c_attn(x).split(self.n_embd, dim=2)
-        # [B, T, C] -> [B, n_head, T, head_dim]
+        # view:      [B, T, C] -> [B, T, n_head, head_dim]
+        # transpose: [B, T, n_head, head_dim] -> [B, n_head, T, head_dim]
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
         k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
 
         # 2. If kv_cache is not None, update kv_cache with (k, v)
+        #    记拼接后的 key/value 序列长度为 T_k = past_len + T
         past_len = kv_cache.seq_len if kv_cache is not None else 0
         if kv_cache is not None:
-            # [B, n_head, T, head_dim] -> [B, n_head, T+past_len, head_dim]
+            # kv_cache.update: [B, n_head, T, head_dim] -> [B, n_head, T_k, head_dim]
             k, v = kv_cache.update(k, v)
         if past_len == 0:
             is_causal = True
@@ -130,16 +134,19 @@ class CausalSelfAttention(nn.Module):
         else:
             # 例如 past_len = 4（缓存 0..3），新进来 T = 3 个 token（绝对位置 4..6）。
             # 拼接后 T_k = past_len + T = 7，注意力矩阵形状为 [3, 7]：
-            # [T, 1]
+            # arange + unsqueeze: [T] -> [T, 1]
             q_pos = torch.arange(past_len, past_len + T, device=x.device)[:, None]
-            # [1, past_len + T]
+            # arange + unsqueeze: [T_k] -> [1, T_k]
             k_pos = torch.arange(0, past_len + T, device=x.device)[None, :]
+            # broadcast <=: [1, T_k] <= [T, 1] -> [T, T_k]
             attn_mask = k_pos <= q_pos
             is_causal = False
 
         # 3. Compute scaled dot-product attention: (q @ k^T) / sqrt(head_dim)
         #    Apply proper causal mask (watch out for T_q != T_k when kv_cache is used!)
         if self.flash:
+            # scaled_dot_product_attention:
+            # q: [B, n_head, T, head_dim], k/v: [B, n_head, T_k, head_dim] -> [B, n_head, T, head_dim]
             y: torch.Tensor = nn.functional.scaled_dot_product_attention(
                 q,
                 k,
@@ -150,18 +157,29 @@ class CausalSelfAttention(nn.Module):
             )
         else:
             # manual implementation of attention
-            # (B, n_head, T, head_dim) * (B, n_head, head_dim, T) -> (B, n_head, T, T)
+            # k.transpose(-2, -1): [B, n_head, T_k, head_dim] -> [B, n_head, head_dim, T_k]
+            # q @ k^T:             [B, n_head, T, head_dim] @ [B, n_head, head_dim, T_k] -> [B, n_head, T, T_k]
             att: torch.Tensor = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
             if is_causal:
+                # masked_fill (此时 past_len == 0, T_k == T; bias 切片 [1, 1, T, T]):
+                # [B, n_head, T, T] -> [B, n_head, T, T]
                 att = att.masked_fill(self.bias[:, :, :T, :T] == 0, float("-inf"))
             elif attn_mask is not None:
+                # masked_fill (attn_mask: [T, T_k] 广播到 [B, n_head, T, T_k]):
+                # [B, n_head, T, T_k] -> [B, n_head, T, T_k]
                 att = att.masked_fill(~attn_mask, float("-inf"))
+            # softmax: [B, n_head, T, T_k] -> [B, n_head, T, T_k]
             att = nn.functional.softmax(att, dim=-1)
+            # attn_dropout: [B, n_head, T, T_k] -> [B, n_head, T, T_k]
             att = self.attn_dropout(att)
-            # (B, n_head, T, T) x (B, n_head, T, head_dim) -> (B, n_head, T, head_dim)
+            # att @ v: [B, n_head, T, T_k] @ [B, n_head, T_k, head_dim] -> [B, n_head, T, head_dim]
             y: torch.Tensor = att @ v
+        # transpose(1, 2):       [B, n_head, T, head_dim] -> [B, T, n_head, head_dim]
+        # contiguous().view(...): [B, T, n_head, head_dim] -> [B, T, C]
         y = y.transpose(1, 2).contiguous().view(B, T, C)
 
         # output projection
+        # c_proj:        [B, T, C] -> [B, T, C]
+        # resid_dropout: [B, T, C] -> [B, T, C]
         y = self.resid_dropout(self.c_proj(y))
         return y

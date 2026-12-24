@@ -72,22 +72,102 @@ $$\text{ratio} = \frac{t - T_{\text{warmup}}}{T_{\text{max}} - T_{\text{warmup}}
 
 ---
 
-## Task 4：手写 KV Cache 增量推理（`attention.py` & `model.py`）
+## Task 4：KV Cache 增量推理深度解析（`attention.py` & `model.py`）
 
-### 核心痛点：为什么无 Cache 解码是 $O(T^2)$ 甚至总计 $O(T^3)$？
-每生成一个新 token，前面所有 token 的 $K, V$ 其实**完全不会变**（因果性保证）。缓存每层历史 $(K_{\text{past}}, V_{\text{past}})$ 后：
-- **Prefill 阶段**：输入 prompt `[B, T_p]`，cache 为空，做标准因果注意力，存入 `[B, H, T_p, D]`。
-- **Decode 阶段**：每次只输入 1 个新 token `[B, 1]`！
+### 4.1 作用：用空间换时间，消除自回归生成的重复计算
+LLM 是自回归（逐 token）生成的。假设输入 Prompt 长度 $T_p$，要继续生成 $N$ 个新 token：
+- **无 KV Cache**：生成第 $t$ 个新 token 时，把历史上所有 $T_p + t - 1$ 个 token 重新喂进模型做完整前向计算，**但我们最后只取最后一个位置的 `logits[:, -1, :]`**！前面所有 token 的 Embedding、QKV 投影、Attention、FFN 全都白算了一遍：
+  - 单步 Attention 计算量：$O((T_p + t)^2)$
+  - 生成 $N$ 个 token 总 Attention 计算量：$\sum_{t=1}^{N} O((T_p + t)^2) = \mathbf{O(N^3)}$（Prompt 较长时极其缓慢）
+- **有 KV Cache**：每层把历史算好的 Key 和 Value 缓存下来。生成第 $t$ 个新 token 时，**只需要把这 1 个新 token 送进模型**：
+  - 单步 Attention 计算量：$O(T_p + t)$（Query 长度永远是 1！）
+  - 生成 $N$ 个 token 总 Attention 计算量：$\sum_{t=1}^{N} O(T_p + t) = \mathbf{O(N^2)}$，且 FFN/LN/投影也从处理 $T_p+t$ 行降到只处理 **1 行**！
 
-### 两个最容易写错的 Bug！
-1. **Position Embedding 偏移量**：输入只有 1 个 token 时，它的位置编号是 `past_len`（而不是 `0`！）。即 `pos = torch.arange(past_len, past_len + T, device=...)`。
-2. **非方阵因果掩码**：当 `T_q < T_k`（例如 `T_q = 1, T_k = past_len + 1` 或分块 Prefill `T_q = 4, T_k = 10`）时，第 `i` 个 query 的绝对位置是 `past_len + i`，它能看到所有满足 `j <= past_len + i` 的 key！用：
-   ```python
-   q_pos = torch.arange(past_len, past_len + T_q, device=device)[:, None]
-   k_pos = torch.arange(0, T_k, device=device)[None, :]
-   causal_mask = k_pos <= q_pos  # [T_q, T_k], True = allowed
-   ```
-   一行通用代码同时覆盖：普通训练（`past_len=0`）、Prefill、单 token Decode、甚至 Chunked Prefill！
+---
+
+### 4.2 原理：为什么可以缓存 `K, V`，而不需要缓存 `Q`？
+这是因果掩码（Causal Mask）赋予的数学不变性：
+
+1. **历史 token 的隐藏状态永不改变**：
+   在第 0 层，位置 $0 \dots t-1$ 的 token 只看自己左侧的 token，看不到未来新增的第 $t$ 个 token；因此第 0 层输出不变，递推到第 $1 \dots L-1$ 层，**所有历史位置的 $h_j^{(l)}$ 及其线性投影 $k_j^{(l)}, v_j^{(l)}$ 严格不变**。
+2. **新 token 只需要历史 token 的 `K` 和 `V`**：
+   位置 $t$ 的注意力输出为：
+   $$\text{Attn}(q_t,\; K_{0:t},\; V_{0:t}) = \text{softmax}\!\left(\frac{q_t K_{0:t}^\top}{\sqrt{D}}\right) V_{0:t}$$
+   - 这里只用到了**当前**的 $q_t$，与历史 $K_{0:t-1}$ 做点积算权重，再对历史 $V_{0:t-1}$ 加权求和；
+   - **历史 $Q_{0:t-1}$ 再也不会被任何未来 token 用到**，所以绝不需要缓存 $Q$。
+
+---
+
+### 4.3 两个推理阶段与张量形状演进
+
+```text
+假设 Prompt 长度 T_p = 4（token 0..3），随后逐个生成 token 4, token 5
+
+[阶段 1: Prefill（预填充，执行 1 次）]
+  输入: input_ids [B, 4]      (pos = 0, 1, 2, 3)
+  计算: q, k, v   [B, H, 4, D]
+  缓存: cache.k ← k [B, H, 4, D]
+        cache.v ← v [B, H, 4, D]
+  输出: logits    [B, 4, V]   ── 取 logits[:, -1, :] 采样得到 token 4
+
+[阶段 2: Decode（解码，每生成一个 token 执行 1 次）]
+  输入: input_ids [B, 1]      (仅 token 4，pos = 4 !)
+  计算: q_new, k_new, v_new   [B, H, 1, D]
+  拼接: cache.k ← cat([cache.k, k_new], dim=2)  ──▶ [B, H, 5, D]
+        cache.v ← cat([cache.v, v_new], dim=2)  ──▶ [B, H, 5, D]
+  注意力: q_new [B,H,1,D] @ cache.k^T [B,H,D,5] ──▶ [B,H,1,5] @ cache.v ──▶ [B,H,1,D]
+  输出: logits    [B, 1, V]   ── 采样得到 token 5，下一轮再拼成 [B, H, 6, D]...
+```
+
+---
+
+### 4.4 三分支因果掩码与广播机制（`attention.py`）
+当 `kv_cache` 更新后，`q` 的长度是 `T`，而 `k, v` 的长度是 `past_len + T`，注意力分数矩阵不再是方阵，而是 **`[T, past_len + T]`**。
+
+| 场景 | 条件 | `is_causal` | `attn_mask` | 原因说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| 普通训练 / Prefill | `past_len == 0` | `True` | `None` | 方阵 `[T, T]`，直接走 FlashAttention/SDPA 最快下三角内核 |
+| 单 token Decode | `past_len > 0` 且 `T == 1` | **`False`** | `None` | 唯一 query 在最右侧（绝对位置 `past_len`），**允许看全部历史 key** |
+| 分块 Prefill | `past_len > 0` 且 `T > 1` | **`False`** | `k_pos <= q_pos` | 矩阵 `[T, past_len + T]`，左块全允许、右块下三角 |
+
+> **⚠️ SDPA 最经典陷阱**：在单 token Decode（`T=1, T_k=5`）时**绝不能传 `is_causal=True`**！PyTorch SDPA 的 `is_causal=True` 是按矩阵**左上角 `(0, 0)`** 对齐的（`k_idx <= q_idx`），在 `[1, 5]` 矩阵上只会保留第 0 列，把历史 `1..4` 全部 mask 掉！
+
+**分块 Prefill 广播图解**（例：`past_len=4, T=3, T_k=7`）：
+```python
+q_pos = torch.arange(past_len, past_len + T, device=x.device)[:, None]  # [3, 1] 竖向量: [4,5,6]^T
+k_pos = torch.arange(0, past_len + T, device=x.device)[None, :]         # [1, 7] 横向量: [0..6]
+attn_mask = k_pos <= q_pos                                              # 广播比较 -> [3, 7]
+```
+```text
+             历史缓存 Key           本次新 Key
+             0   1   2   3   |   4   5   6   ← k_pos
+q_pos = 4: [ T   T   T   T   |   T   F   F ]  # token 4 看 0..4，不偷看 5, 6
+q_pos = 5: [ T   T   T   T   |   T   T   F ]  # token 5 看 0..5，不偷看 6
+q_pos = 6: [ T   T   T   T   |   T   T   T ]  # token 6 看 0..6
+```
+**布尔极性注意**：
+- `F.scaled_dot_product_attention(..., attn_mask=attn_mask)` 中 `True` = 保留、`False` = 屏蔽 → 直接传 `attn_mask`；
+- 手动 `att.masked_fill(mask, float("-inf"))` 中 `True` = 填入 `-inf`（屏蔽）→ 必须传 **`~attn_mask`**。
+
+---
+
+### 4.5 代价：KV Cache 的显存占用账本（衔接 Stage 03 / 05）
+KV Cache 是**典型的空间换时间**，每个 token 每层都要存一份 `K` 和一份 `V`：
+$$\text{KV Cache Bytes} = 2 \times n_{\text{layer}} \times B \times T_{\text{total}} \times n_{\text{head}} \times D \times \text{sizeof(dtype)}$$
+
+以 **GPT-2 Small**（`n_layer=12, n_embd=768, T=1024, BF16=2B`）为例：
+- 单条序列（`B=1`）：`2 × 12 × 1 × 1024 × 768 × 2 ≈ 37.7 MB`；
+- 大并发（`B=64`）：`≈ 2.4 GB`；如果是 70B 长上下文模型（`T=128k`），KV Cache 往往会**比模型权重本身还大**！
+
+这也正是后续两个阶段核心技术的由来：
+- **Stage 03**：**GQA**（共享 KV 头，压缩 `n_rep` 倍）与 **DeepSeek MLA**（低秩潜向量压缩，节省 80%–95% KV 显存）；
+- **Stage 05**：**PagedAttention**（分页消除碎片）、**RadixAttention**（前缀树跨请求复用 KV）、**KV Cache INT8/INT4 量化**。
+
+---
+
+### 4.6 两个最容易写错的 Bug！
+1. **Position Embedding 偏移量**：Decode 时只传入 1 个 token，但它的位置编号是 `past_len`（而不是 `0`！），即 `pos = torch.arange(past_len, past_len + T, device=device)`，且长度检查要写 `assert past_len + T <= self.config.block_size`。
+2. **类属性 vs 实例属性 & 逐层独立 cache**：每一层必须有自己独立的 `KVCache` 实例（`kv_caches[i]`），读取历史长度时要写 `kv_cache.seq_len`（不要误写成类名 `KVCache.seq_len`）。
 
 ### 验证
 `pytest 01_mini_gpt_e2e/tests -k task4 -v` —— 要求 Prefill + 逐步 KV Cache 解码与全序列前向逐元素误差 `< 1e-5`。

@@ -157,10 +157,13 @@ class MiniGPTFabricRunner:
             model = model.to(self.fabric.device)
         if self.train_config.compile and hasattr(torch, "compile"):
             model = torch.compile(model)
+        # Fabric's 16-mixed GradScaler + clip_gradients does not support fused AdamW unscaling
+        allow_fused = self.train_config.precision != "16-mixed"
         optimizer = configure_optimizers(
             model,
             weight_decay=self.train_config.weight_decay,
             learning_rate=self.train_config.lr,
+            allow_fused=allow_fused,
         )
         return self.fabric.setup(model, optimizer)
 

@@ -57,6 +57,7 @@ def configure_optimizers(
     weight_decay: float,
     learning_rate: float,
     betas: tuple[float, float] = (0.9, 0.95),
+    allow_fused: bool = True,
 ) -> torch.optim.AdamW:
     """Create AdamW with decoupled weight decay ONLY on >= 2D weight tensors.
 
@@ -87,9 +88,9 @@ def configure_optimizers(
         f"with {num_nodecay_params:,} parameters"
     )
 
-    # Create AdamW optimizer and use the fused CUDA kernel when available
+    # Create AdamW optimizer; fused CUDA kernel conflicts with Fabric's 16-mixed GradScaler clip
     fused_available = "fused" in inspect.signature(torch.optim.AdamW).parameters
-    use_fused = fused_available and any(p.is_cuda for p in decay_params)
+    use_fused = allow_fused and fused_available and any(p.is_cuda for p in decay_params)
     extra_args = {"fused": True} if use_fused else {}
     print(f"using fused AdamW: {use_fused}")
     optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=betas, **extra_args)

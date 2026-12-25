@@ -29,7 +29,7 @@ train:
   warmup_steps: 200
   weight_decay: 0.1
   grad_clip: 1.0
-  compile: false           # Skip long first-step compile on ephemeral Kaggle sessions
+  compile: true           # Skip long first-step compile on ephemeral Kaggle sessions
   save_interval: 500       # Save step_XXXXX.ckpt every N steps (0 to disable)
   resume_from: null        # Path to checkpoint to resume training from
   checkpoint_dir: checkpoints/kaggle_t4x2

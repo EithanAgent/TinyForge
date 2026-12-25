@@ -19,6 +19,7 @@ model:
   bias: false
 
 train:
+  data_dir: /kaggle/working/data/fineweb_edu  # Built by prepare_fineweb_edu.py (uint16 memmap)
   batch_size: 4            # Safe per-GPU batch size on 16GB T4 with DDP
   grad_accum_steps: 8      # Effective batch = 4 * 2 GPUs * 8 = 64 sequences/step
   max_steps: 5000

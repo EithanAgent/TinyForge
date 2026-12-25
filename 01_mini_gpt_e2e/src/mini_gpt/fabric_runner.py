@@ -32,6 +32,7 @@ class FabricTrainConfig:
     eval_interval: int = 50
     save_interval: int = 0
     resume_from: str | None = None
+    data_dir: str | None = None
     lr: float = 1e-3
     min_lr: float = 1e-4
     warmup_steps: int = 50
@@ -131,6 +132,7 @@ class MiniGPTFabricRunner:
             eval_interval=int(train_raw.get("eval_interval", 50)),
             save_interval=int(train_raw.get("save_interval", 0)),
             resume_from=train_raw.get("resume_from"),
+            data_dir=train_raw.get("data_dir"),
             lr=float(train_raw.get("lr", 1e-3)),
             min_lr=float(train_raw.get("min_lr", 1e-4)),
             warmup_steps=int(train_raw.get("warmup_steps", 50)),

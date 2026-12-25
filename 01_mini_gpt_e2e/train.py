@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """Runnable training & sampling entry point for Stage 01 (MiniGPT + Lightning Fabric).
 
-Uses your own implemented core (`MiniGPT`, `generate`, `configure_optimizers`, `get_cosine_lr`)
-wrapped in `MiniGPTFabricRunner` (Lightning Fabric) for device / mixed-precision / grad-accum /
-DDP / checkpoint management.
+Supports two data sources:
+  1. Pre-tokenized uint16 memmap directory (--data-dir, e.g. from prepare_fineweb_edu.py)
+     -> zero-copy, ~0 MB RAM overhead, ideal for multi-GPU DDP on Kaggle / RTX 4090!
+  2. Plain UTF-8 text file (--data input.txt) or built-in Shakespeare toy sample.
 
 Quick start:
     # Fast smoke test (CPU / MX450, built-in toy corpus)
     uv run python 01_mini_gpt_e2e/train.py --config 01_mini_gpt_e2e/configs/tiny_dev.yaml
 
+    # Train GPT-2 Small on FineWeb-Edu uint16 .bin (Kaggle dual T4 DDP)
+    python 01_mini_gpt_e2e/train.py --config 01_mini_gpt_e2e/configs/kaggle_t4x2.yaml \
+        --data-dir /kaggle/working/data/fineweb_edu
+
     # Train on any local .txt file (GPT-2 BPE via tiktoken)
     uv run python 01_mini_gpt_e2e/train.py --data input.txt
-
-    # Override steps and sample prompt after training
-    uv run python 01_mini_gpt_e2e/train.py --max-steps 500 --prompt "ROMEO:" --max-new-tokens 120
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
+import numpy as np
 import tiktoken
 import torch
 
@@ -59,7 +62,7 @@ def load_text_tokens(
         text = DEFAULT_SAMPLE_TEXT
         print(
             f"[data] Using built-in sample corpus ({len(text):,} chars). "
-            "Pass --data <file.txt> for custom data."
+            "Pass --data <file.txt> or --data-dir <dir> for custom data."
         )
 
     n = len(text)
@@ -79,7 +82,7 @@ def make_batch_iter(
     batch_size: int,
     block_size: int,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
-    """Infinite random contiguous (x, y) batch generator for language modeling."""
+    """Infinite random contiguous (x, y) batch generator for in-memory tensors."""
     max_start = len(tokens) - block_size - 1
     if max_start <= 0:
         raise ValueError(f"Corpus too short ({len(tokens)} tokens) for block_size={block_size}.")
@@ -87,6 +90,31 @@ def make_batch_iter(
         ix = torch.randint(0, max_start, (batch_size,))
         x = torch.stack([tokens[i : i + block_size] for i in ix])
         y = torch.stack([tokens[i + 1 : i + 1 + block_size] for i in ix])
+        yield x, y
+
+
+def make_memmap_batch_iter(
+    bin_path: Path,
+    batch_size: int,
+    block_size: int,
+) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    """Infinite zero-copy batch generator reading uint16 memmap `.bin` (nanoGPT pattern)."""
+    probe = np.memmap(bin_path, dtype=np.uint16, mode="r")
+    n_tokens = len(probe)
+    max_start = n_tokens - block_size - 1
+    if max_start <= 0:
+        raise ValueError(f"{bin_path} too short ({n_tokens} tokens) for block_size={block_size}.")
+
+    while True:
+        # Re-open read-only memmap view to avoid page-cache bloat on huge corpora
+        data = np.memmap(bin_path, dtype=np.uint16, mode="r")
+        ix = torch.randint(0, max_start, (batch_size,)).tolist()
+        x = torch.stack(
+            [torch.from_numpy(data[i : i + block_size].astype(np.int64)) for i in ix]
+        )
+        y = torch.stack(
+            [torch.from_numpy(data[i + 1 : i + 1 + block_size].astype(np.int64)) for i in ix]
+        )
         yield x, y
 
 
@@ -104,7 +132,13 @@ def parse_args() -> argparse.Namespace:
         "--config",
         type=str,
         default="01_mini_gpt_e2e/configs/tiny_dev.yaml",
-        help="Path to YAML config (tiny_dev.yaml or rtx4090.yaml)",
+        help="Path to YAML config (tiny_dev.yaml, kaggle_t4x2.yaml, or rtx4090.yaml)",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=str,
+        default=None,
+        help="Directory containing uint16 train.bin and val.bin (overrides config train.data_dir)",
     )
     parser.add_argument("--data", type=str, default=None, help="Path to UTF-8 text file (optional)")
     parser.add_argument("--max-steps", type=int, default=None, help="Override train.max_steps")
@@ -130,7 +164,6 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     enc = tiktoken.get_encoding("gpt2")
-    train_tokens, val_tokens = load_text_tokens(args.data, enc)
 
     runner = MiniGPTFabricRunner.from_yaml(args.config)
     if runner.model_config.vocab_size < enc.n_vocab:
@@ -143,6 +176,36 @@ def main() -> None:
     if args.save_interval is not None:
         runner.train_config.save_interval = args.save_interval
 
+    # Prefer --data (explicit .txt), else --data-dir, else config train.data_dir, else toy corpus
+    data_dir = None if args.data else (args.data_dir or runner.train_config.data_dir)
+    if data_dir is not None:
+        train_bin = Path(data_dir) / "train.bin"
+        val_bin = Path(data_dir) / "val.bin"
+        if not train_bin.exists() or not val_bin.exists():
+            raise FileNotFoundError(
+                f"Expected train.bin and val.bin under {data_dir}. "
+                "Run `python 01_mini_gpt_e2e/src/data/prepare_fineweb_edu.py --out-dir ...` first."
+            )
+        n_train = len(np.memmap(train_bin, dtype=np.uint16, mode="r"))
+        n_val = len(np.memmap(val_bin, dtype=np.uint16, mode="r"))
+        runner.fabric.print(
+            f"[data] memmap {data_dir}: train={n_train:,} tokens, val={n_val:,} tokens (uint16)"
+        )
+        train_iter = make_memmap_batch_iter(
+            train_bin, runner.train_config.batch_size, runner.model_config.block_size
+        )
+        val_iter = make_memmap_batch_iter(
+            val_bin, runner.train_config.batch_size, runner.model_config.block_size
+        )
+    else:
+        train_tokens, val_tokens = load_text_tokens(args.data, enc)
+        train_iter = make_batch_iter(
+            train_tokens, runner.train_config.batch_size, runner.model_config.block_size
+        )
+        val_iter = make_batch_iter(
+            val_tokens, runner.train_config.batch_size, runner.model_config.block_size
+        )
+
     model, optimizer = runner.setup_model(MiniGPT(runner.model_config))
 
     resume_path = args.resume or runner.train_config.resume_from
@@ -153,32 +216,26 @@ def main() -> None:
             f"[resume] Loaded checkpoint from {resume_path} (start_step={start_step})"
         )
 
-    train_iter = make_batch_iter(
-        train_tokens, runner.train_config.batch_size, runner.model_config.block_size
-    )
-    val_iter = make_batch_iter(
-        val_tokens, runner.train_config.batch_size, runner.model_config.block_size
-    )
-
     runner.fit(model, optimizer, train_iter, val_iter, start_step=start_step)
     ckpt_path = runner.save_checkpoint(model, optimizer, step=runner.train_config.max_steps)
     runner.fabric.print(f"[ckpt] Saved checkpoint to {ckpt_path}")
 
-    # Post-training sample generation with KV Cache
-    model.eval()
-    prompt_ids = torch.tensor(
-        [enc.encode_ordinary(args.prompt)], dtype=torch.long, device=runner.fabric.device
-    )
-    out_ids = generate(
-        model,
-        prompt_ids,
-        max_new_tokens=args.max_new_tokens,
-        temperature=args.temperature,
-        top_k=args.top_k,
-        use_kv_cache=True,
-    )
-    runner.fabric.print("\n=== SAMPLE ===")
-    runner.fabric.print(decode_tokens(out_ids[0], enc))
+    # Post-training sample generation on rank 0 only (avoids duplicate prints under DDP)
+    if runner.fabric.is_global_zero:
+        model.eval()
+        prompt_ids = torch.tensor(
+            [enc.encode_ordinary(args.prompt)], dtype=torch.long, device=runner.fabric.device
+        )
+        out_ids = generate(
+            model,
+            prompt_ids,
+            max_new_tokens=args.max_new_tokens,
+            temperature=args.temperature,
+            top_k=args.top_k,
+            use_kv_cache=True,
+        )
+        runner.fabric.print("\n=== SAMPLE ===")
+        runner.fabric.print(decode_tokens(out_ids[0], enc))
 
 
 if __name__ == "__main__":

@@ -8,12 +8,15 @@
 01_mini_gpt_e2e/
 ├── README.md                  # 本文件（阶段概览与命令清单）
 ├── TUTORIAL.md                # 详细原理、维度流、5 个任务指引与常见踩坑
+├── KAGGLE.md                  # Kaggle 免费双 T4 + FineWeb-Edu 完整实战指南
 ├── train.py                   # 可直接运行的训练 + 采样入口（Lightning Fabric）
 ├── configs/
 │   ├── tiny_dev.yaml          # CPU / 2GB MX450 调试配置（几秒跑完）
 │   ├── kaggle_t4x2.yaml       # Kaggle 免费双 T4 (2×16GB, FP16 DDP) GPT-2 Small 配置
 │   └── rtx4090.yaml           # RTX 4090 (24GB BF16) 完整 GPT-2 Small 配置
-├── src/mini_gpt/
+├── src/
+│   ├── data/                  # shakespeare/download.py & prepare_fineweb_edu.py
+│   └── mini_gpt/
 │   ├── config.py              # GPTConfig（已完成）
 │   ├── fabric_runner.py       # Lightning Fabric 训练外壳（已完成：设备/bf16/梯度累积/DDP/Checkpoint）
 │   ├── attention.py           # [TODO Task 1 & 4] CausalSelfAttention + KVCache
@@ -50,8 +53,9 @@ uv run python 01_mini_gpt_e2e/train.py --config 01_mini_gpt_e2e/configs/tiny_dev
 # 从 checkpoint 断点续训
 uv run python 01_mini_gpt_e2e/train.py --config 01_mini_gpt_e2e/configs/tiny_dev.yaml --data input.txt --resume checkpoints/tiny_dev/last.ckpt
 
-# Kaggle 免费双 T4 (2×16GB, FP16 DDP)
-python 01_mini_gpt_e2e/train.py --config 01_mini_gpt_e2e/configs/kaggle_t4x2.yaml --data /kaggle/input/.../input.txt
+# Kaggle 免费双 T4 + FineWeb-Edu（详见 KAGGLE.md）
+python 01_mini_gpt_e2e/src/data/prepare_fineweb_edu.py --out-dir /kaggle/working/data/fineweb_edu
+python 01_mini_gpt_e2e/train.py --config 01_mini_gpt_e2e/configs/kaggle_t4x2.yaml --data-dir /kaggle/working/data/fineweb_edu
 
 # 查看 TensorBoard 日志（需安装 uv sync --extra logging）
 tensorboard --logdir logs

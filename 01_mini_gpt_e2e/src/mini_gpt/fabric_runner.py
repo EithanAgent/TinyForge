@@ -6,6 +6,7 @@ DDP/FSDP strategy switching, TensorBoard / W&B logging, interval checkpointing, 
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,7 @@ class FabricTrainConfig:
     batch_size: int = 16
     grad_accum_steps: int = 1
     max_steps: int = 500
+    log_interval: int = 20
     eval_interval: int = 50
     save_interval: int = 0
     resume_from: str | None = None
@@ -129,6 +131,7 @@ class MiniGPTFabricRunner:
             batch_size=int(train_raw.get("batch_size", 16)),
             grad_accum_steps=int(train_raw.get("grad_accum_steps", 1)),
             max_steps=int(train_raw.get("max_steps", 500)),
+            log_interval=int(train_raw.get("log_interval", 20)),
             eval_interval=int(train_raw.get("eval_interval", 50)),
             save_interval=int(train_raw.get("save_interval", 0)),
             resume_from=train_raw.get("resume_from"),
@@ -149,7 +152,9 @@ class MiniGPTFabricRunner:
         return cls(model_cfg, train_cfg)
 
     def setup_model(self, model: nn.Module) -> tuple[Any, Any]:
-        """Configure your AdamW optimizer and wrap (model, optimizer) with Fabric."""
+        """Move model to target device (enabling fused CUDA AdamW) and wrap with Fabric."""
+        if self.train_config.strategy != "fsdp":
+            model = model.to(self.fabric.device)
         if self.train_config.compile and hasattr(torch, "compile"):
             model = torch.compile(model)
         optimizer = configure_optimizers(
@@ -180,6 +185,15 @@ class MiniGPTFabricRunner:
             )
             return last_metrics
 
+        t_log = time.perf_counter()
+        log_steps = 0
+        log_tokens = 0
+        device = self.fabric.device
+        tokens_per_step = (
+            cfg.batch_size * cfg.grad_accum_steps * self.model_config.block_size
+            * self.fabric.world_size
+        )
+
         for step in range(start_step, cfg.max_steps):
             lr = get_cosine_lr(
                 step=step,
@@ -192,7 +206,7 @@ class MiniGPTFabricRunner:
                 pg["lr"] = lr
 
             optimizer.zero_grad(set_to_none=True)
-            accum_loss = 0.0
+            accum_loss: torch.Tensor | None = None
 
             for micro_step in range(cfg.grad_accum_steps):
                 try:
@@ -200,33 +214,71 @@ class MiniGPTFabricRunner:
                 except StopIteration:
                     batch_iter = iter(train_batches)
                     x, y = next(batch_iter)
-                x, y = self.fabric.to_device((x, y))
+                if device.type == "cuda":
+                    x = x.to(device, non_blocking=True)
+                    y = y.to(device, non_blocking=True)
+                else:
+                    x, y = self.fabric.to_device((x, y))
 
                 is_accumulating = micro_step < cfg.grad_accum_steps - 1
                 with self.fabric.no_backward_sync(model, enabled=is_accumulating):
                     _, loss = model(x, targets=y)
                     scaled_loss = loss / cfg.grad_accum_steps
                     self.fabric.backward(scaled_loss)
-                    accum_loss += float(scaled_loss.detach().item())
+                    if accum_loss is None:
+                        accum_loss = scaled_loss.detach()
+                    else:
+                        accum_loss = accum_loss + scaled_loss.detach()
 
             grad_norm = self.fabric.clip_gradients(model, optimizer, max_norm=cfg.grad_clip)
             optimizer.step()
 
-            last_metrics = {
-                "train/loss": accum_loss,
-                "train/lr": lr,
-                "train/grad_norm": float(grad_norm) if grad_norm is not None else 0.0,
-            }
+            log_steps += 1
+            log_tokens += tokens_per_step
 
-            if step % cfg.eval_interval == 0 or step == cfg.max_steps - 1:
-                if val_batches is not None:
+            is_log_step = (cfg.log_interval > 0 and step % cfg.log_interval == 0) or (
+                step == cfg.max_steps - 1
+            )
+            is_eval_step = (cfg.eval_interval > 0 and step % cfg.eval_interval == 0) or (
+                step == cfg.max_steps - 1
+            )
+            if is_log_step or is_eval_step:
+                # Sync GPU via .item() BEFORE reading perf_counter for accurate tok/s timing
+                loss_val = float(accum_loss.item()) if accum_loss is not None else 0.0
+                dt = max(time.perf_counter() - t_log, 1e-6)
+                tok_per_sec = log_tokens / dt
+                ms_per_step = (dt / log_steps) * 1000.0
+                eta_sec = (cfg.max_steps - step - 1) * (dt / log_steps)
+                eta_h, eta_rem = divmod(int(eta_sec), 3600)
+                eta_m = eta_rem // 60
+
+                last_metrics = {
+                    "train/loss": loss_val,
+                    "train/lr": lr,
+                    "train/grad_norm": float(grad_norm) if grad_norm is not None else 0.0,
+                    "train/tok_per_sec": tok_per_sec,
+                }
+                if is_eval_step and val_batches is not None:
                     last_metrics["val/loss"] = self.evaluate(model, val_batches)
                     model.train()
+
                 self.fabric.log_dict(last_metrics, step=step)
-                self.fabric.print(
+                msg = (
                     f"[step {step:05d}/{cfg.max_steps}] "
-                    + " | ".join(f"{k}={v:.4f}" for k, v in last_metrics.items())
+                    f"loss={last_metrics['train/loss']:.4f} | "
+                    f"lr={lr:.2e} | "
+                    f"gn={last_metrics['train/grad_norm']:.2f} | "
+                    f"{ms_per_step:.0f}ms/step | "
+                    f"{tok_per_sec:,.0f} tok/s | "
+                    f"eta={eta_h}h{eta_m:02d}m"
                 )
+                if "val/loss" in last_metrics:
+                    msg += f" | val/loss={last_metrics['val/loss']:.4f}"
+                self.fabric.print(msg)
+
+                t_log = time.perf_counter()
+                log_steps = 0
+                log_tokens = 0
 
             next_step = step + 1
             if (

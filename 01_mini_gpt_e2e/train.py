@@ -97,24 +97,36 @@ def make_memmap_batch_iter(
     bin_path: Path,
     batch_size: int,
     block_size: int,
+    reopen_every: int = 1000,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
-    """Infinite zero-copy batch generator reading uint16 memmap `.bin` (nanoGPT pattern)."""
-    probe = np.memmap(bin_path, dtype=np.uint16, mode="r")
-    n_tokens = len(probe)
+    """Infinite low-overhead batch generator reading uint16 memmap `.bin` (nanoGPT pattern)."""
+    data = np.memmap(bin_path, dtype=np.uint16, mode="r")
+    n_tokens = len(data)
     max_start = n_tokens - block_size - 1
     if max_start <= 0:
         raise ValueError(f"{bin_path} too short ({n_tokens} tokens) for block_size={block_size}.")
 
+    use_pin = torch.cuda.is_available()
+    x_np = np.empty((batch_size, block_size), dtype=np.int64)
+    y_np = np.empty((batch_size, block_size), dtype=np.int64)
+    step = 0
+
     while True:
-        # Re-open read-only memmap view to avoid page-cache bloat on huge corpora
-        data = np.memmap(bin_path, dtype=np.uint16, mode="r")
+        if step > 0 and step % reopen_every == 0:
+            # Periodically refresh memmap view to prevent OS page-cache bloat on huge corpora
+            data = np.memmap(bin_path, dtype=np.uint16, mode="r")
         ix = torch.randint(0, max_start, (batch_size,)).tolist()
-        x = torch.stack(
-            [torch.from_numpy(data[i : i + block_size].astype(np.int64)) for i in ix]
-        )
-        y = torch.stack(
-            [torch.from_numpy(data[i + 1 : i + 1 + block_size].astype(np.int64)) for i in ix]
-        )
+        for row, i in enumerate(ix):
+            x_np[row] = data[i : i + block_size]
+            y_np[row] = data[i + 1 : i + 1 + block_size]
+        if use_pin:
+            # pin_memory() allocates a fresh pinned tensor directly (avoids double CPU copy)
+            x = torch.from_numpy(x_np).pin_memory()
+            y = torch.from_numpy(y_np).pin_memory()
+        else:
+            x = torch.from_numpy(x_np.copy())
+            y = torch.from_numpy(y_np.copy())
+        step += 1
         yield x, y
 
 

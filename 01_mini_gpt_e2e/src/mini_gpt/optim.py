@@ -14,6 +14,7 @@ Hands-on reference:
 
 from __future__ import annotations
 
+import inspect
 import math
 from typing import TYPE_CHECKING
 
@@ -86,8 +87,12 @@ def configure_optimizers(
         f"with {num_nodecay_params:,} parameters"
     )
 
-    # Create AdamW optimizer and use the fused version if it is available
-    optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=betas)
+    # Create AdamW optimizer and use the fused CUDA kernel when available
+    fused_available = "fused" in inspect.signature(torch.optim.AdamW).parameters
+    use_fused = fused_available and any(p.is_cuda for p in decay_params)
+    extra_args = {"fused": True} if use_fused else {}
+    print(f"using fused AdamW: {use_fused}")
+    optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=betas, **extra_args)
     return optimizer
 
 

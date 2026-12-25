@@ -20,9 +20,10 @@ model:
 
 train:
   data_dir: /kaggle/working/data/fineweb_edu  # Built by prepare_fineweb_edu.py (uint16 memmap)
-  batch_size: 4            # Safe per-GPU batch size on 16GB T4 with DDP
-  grad_accum_steps: 8      # Effective batch = 4 * 2 GPUs * 8 = 64 sequences/step
+  batch_size: 8            # Uses ~11-13 GiB per 16GB T4 (was 4 using only 7.5 GiB)
+  grad_accum_steps: 4      # Effective batch = 8 * 2 GPUs * 4 * 1024 = 65,536 tokens/step
   max_steps: 5000
+  log_interval: 20         # Print loss, tok/s, ms/step, ETA every N steps
   eval_interval: 250
   lr: 6.0e-4
   min_lr: 6.0e-5
